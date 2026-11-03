@@ -12,14 +12,17 @@ import meshcat_shapes
 import argparse
 
 
-from visuals import *
+import numpy as np
+import matplotlib.pyplot as plt
+import h5py as h5
+from visuals import plot_foot_steps
 from robot import Robot
 from perturbation import Perturbation
 from footstep_planner import FootstepPlanner
 from controller import MPC
 
 
-from utils import *
+from utils import get_file_path, group_not_none
 from move_foot import (
     move_foot,
     get_foot_curve,
