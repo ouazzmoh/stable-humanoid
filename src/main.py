@@ -124,7 +124,6 @@ spacing = (
 # lateral spacing between feet
 duration_double_init = 0.8  # (s)  # Duration of double support at the beginning
 duration_step = 0.8  # (s)  Duration of a step
-steps = int(simulation_time / T_control)
 alpha = 1  # Weight for jerk
 gamma = 1  # Weight for zk_ref
 beta = 1  # Weight for velocity
@@ -198,38 +197,6 @@ def move(trajectory_type:str,
         perturbations=perturbations,
         name=trajectory_type.title() + "Walk",
     )
-
-    # Initialize state of the robot
-    robot_mpc.initialize_position(xk_init, yk_init, g)
-
-    # Parameters
-    N = int(prediction_time / T_pred)
-    T = T_pred  # Used for intermediate visualizations
-    n_iterations = int(simulation_time / T_control)
-
-
-    # Running the script like the commented area allows for separation between trajectory
-    # planning and inverse kinematics
-    # Run the MPC
-    # com_x, com_y, cop_x, cop_y = [], [], [], []
-
-    # for i in range(n_iterations):
-    #     # print(vars(robot_mpc))
-    #     # sys.exit()
-    #     (
-    #         curr_com,
-    #         _,
-    #         _,
-    #         curr_cop,
-    #         curr_left,
-    #         curr_right,
-    #     ) = robot_mpc.get_positional_attributes()
-    #     com_x.append(curr_com[0])
-    #     com_y.append(curr_com[1])
-    #     cop_x.append(curr_cop[0])
-    #     cop_y.append(curr_cop[1])
-    #     # Run the MPC iteration and update the robot state
-    #     controller.MPC_iteration(i, N, T, file=None)
 
     cop_x, com_x, cop_y, com_y = controller.run_MPC(filename=filename)
 
@@ -423,10 +390,14 @@ def move(trajectory_type:str,
         file.close()
 
 
-def main(trajectory_type, debug, store, filename):
-    # Add perturbation if needed
-    perturbations = [Perturbation(0, 0.6, 6)]
-    move(trajectory_type=trajectory_type, debug=debug, store=store, filename=filename, perturbations=None)
+# A sideways shove, applied once the robot is well into its stride. Off by
+# default: enabling it legitimately changes the resulting trajectory.
+DEFAULT_PERTURBATIONS = [Perturbation(0, 0.6, 6)]
+
+
+def main(trajectory_type, debug, store, filename, perturbations=None):
+    move(trajectory_type=trajectory_type, debug=debug, store=store,
+         filename=filename, perturbations=perturbations)
 
 
 if __name__ == "__main__":
@@ -438,12 +409,15 @@ if __name__ == "__main__":
     parser.add_argument("--debug", action="store_true", help="Show intermediate plots")
     parser.add_argument("--store", action="store_true", help="Store the QP data")
     parser.add_argument("--filename", type=str, help="Filename to store the QP data")
+    parser.add_argument("--perturb", action="store_true",
+                        help="Apply a lateral push mid-walk (changes the trajectory)")
 
     args = parser.parse_args()
     print(args)
     if args.trajectory_type not in ["forward", "upwards", "upwards_turning"]:
         raise ValueError("Please provide a valid trajectory type : forward, upwards, upwards_turning")
 
-    main(args.trajectory_type, args.debug, args.store, args.filename)
+    main(args.trajectory_type, args.debug, args.store, args.filename,
+         perturbations=DEFAULT_PERTURBATIONS if args.perturb else None)
 
 
