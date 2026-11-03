@@ -10,7 +10,7 @@ from pink.tasks import FrameTask, PostureTask
 from com_task import ComTask
 import meshcat_shapes
 import argparse
-from typing import Optional
+from typing import NamedTuple, Optional
 
 
 import numpy as np
@@ -19,6 +19,7 @@ import h5py as h5
 from visuals import plot_foot_steps
 from robot import Robot
 from config import SimulationConfig
+from jvrc_posture import JVRC_Q_REF
 from perturbation import Perturbation
 from footstep_planner import FootstepPlanner
 from controller import MPC
@@ -41,69 +42,34 @@ except ModuleNotFoundError:
 
 
 
-robot = load_robot_description("jvrc_description", root_joint=pin.JointModelFreeFlyer())
-viz = pin.visualize.MeshcatVisualizer(
-    robot.model, robot.collision_model, robot.visual_model
-)
-robot.setVisualizer(viz, init=False)
-list_data = [
-    8.29756125e-02,
-    -9.10813747e-05,
-    8.69033893e-03,
-    7.94971455e-05,
-    -2.00299738e-03,
-    -5.32537164e-06,
-    9.99997991e-01,
-    -1.82130515e-02,
-    -7.96762498e-05,
-    -2.81783003e-05,
-    3.98387475e-01,
-    -3.01838539e-05,
-    -3.88145027e-01,
-    -1.79387328e-02,
-    -4.68154345e-05,
-    -3.64688202e-05,
-    3.97755529e-01,
-    -6.64565981e-05,
-    -3.87904610e-01,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-    0.00000000e00,
-]
-q_ref = np.array(list_data)
-robot.q0 = q_ref
-configuration = Configuration(robot.model, robot.data, robot.q0)
-
 CONFIG = SimulationConfig()
+
+
+class PinocchioScene(NamedTuple):
+    """The loaded robot, its visualizer, and the pink configuration on it."""
+
+    robot: object
+    viz: "pin.visualize.MeshcatVisualizer"
+    configuration: Configuration
+
+
+def build_scene(q_ref: np.ndarray = JVRC_Q_REF) -> PinocchioScene:
+    """Load the JVRC model, attach a Meshcat visualizer and build the
+    pink Configuration at the reference posture.
+
+    Does not open the viewer -- that happens in the IK replay.
+    """
+    robot = load_robot_description(
+        "jvrc_description", root_joint=pin.JointModelFreeFlyer()
+    )
+    viz = pin.visualize.MeshcatVisualizer(
+        robot.model, robot.collision_model, robot.visual_model
+    )
+    robot.setVisualizer(viz, init=False)
+    robot.q0 = q_ref
+    return PinocchioScene(
+        robot, viz, Configuration(robot.model, robot.data, robot.q0)
+    )
 
 
 def resolve_com_height(config: SimulationConfig,
@@ -125,9 +91,14 @@ def resolve_com_height(config: SimulationConfig,
     )[2] + config.com_height_offset
 
 
-h = resolve_com_height(CONFIG, configuration)  # (m)
-robot_mpc = Robot(h, CONFIG.foot_dimensions,
-                  spacing_x=CONFIG.spacing[0], spacing_y=CONFIG.spacing[1])
+def build_mpc_robot(config: SimulationConfig,
+                    scene: Optional[PinocchioScene]) -> Robot:
+    """The simplified robot the MPC plans against."""
+    h = resolve_com_height(
+        config, scene.configuration if scene is not None else None
+    )
+    return Robot(h, config.foot_dimensions,
+                 spacing_x=config.spacing[0], spacing_y=config.spacing[1])
 
 
 def move(trajectory_type:str,
@@ -148,8 +119,11 @@ def move(trajectory_type:str,
 
     """
     # Problem variables
-    xk_init = (0, 0, 0)
-    yk_init = (0, 0, 0)
+    xk_init = CONFIG.xk_init
+    yk_init = CONFIG.yk_init
+    scene = build_scene()
+    robot, viz, configuration = scene
+    robot_mpc = build_mpc_robot(CONFIG, scene)
     # Footstep planning
     step_planner = FootstepPlanner(
         robot_mpc,
