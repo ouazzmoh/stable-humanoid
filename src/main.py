@@ -10,7 +10,7 @@ from pink.tasks import FrameTask, PostureTask
 from com_task import ComTask
 import meshcat_shapes
 import argparse
-from typing import NamedTuple, Optional
+from typing import List, NamedTuple, Optional, Tuple
 
 
 import numpy as np
@@ -41,7 +41,6 @@ except ModuleNotFoundError:
     )
 
 
-
 CONFIG = SimulationConfig()
 
 
@@ -51,6 +50,26 @@ class PinocchioScene(NamedTuple):
     robot: object
     viz: "pin.visualize.MeshcatVisualizer"
     configuration: Configuration
+
+
+class CopReference(NamedTuple):
+    """The centre-of-pressure bounds the MPC tracks, sampled on `t`."""
+
+    t: np.ndarray
+    zk_min_x: np.ndarray
+    zk_max_x: np.ndarray
+    zk_min_y: np.ndarray
+    zk_max_y: np.ndarray
+    theta_ref: np.ndarray
+
+
+class MpcResult(NamedTuple):
+    """CoP and CoM trajectories, in the order `MPC.run_MPC` returns them."""
+
+    cop_x: np.ndarray
+    com_x: np.ndarray
+    cop_y: np.ndarray
+    com_y: np.ndarray
 
 
 def build_scene(q_ref: np.ndarray = JVRC_Q_REF) -> PinocchioScene:
@@ -101,82 +120,96 @@ def build_mpc_robot(config: SimulationConfig,
                  spacing_x=config.spacing[0], spacing_y=config.spacing[1])
 
 
-def move(trajectory_type:str,
-         debug: bool = False,
-         store: bool = False,
-         perturbations: Perturbation = None,
-         filename: str =None):
-    """
-    Main function to run the simulation
-    Args:
-        trajectory_type: in forward, upwards, upwards_turning
-        debug: if True, will plot intermediate trajectories for the feet during some prediction horizons
-        store: if True, will store the MPC problems and inverse kinematics problems in hdf5 files, useful for
-               benchmarking
-        perturbations: instance of Perturbation class, it allows applying perturbations to the robot during walking
-        filename: name of the hdf5 file to store the data, only relevant if store is True
-    Returns:
+def plan_footsteps(config: SimulationConfig,
+                   robot_mpc: Robot,
+                   trajectory_type: str) -> Tuple[FootstepPlanner, CopReference]:
+    """Plan the footsteps and sample their CoP bounds onto the control grid.
 
+    The returned CopReference must be fully materialised here, before any MPC
+    is built -- see the ordering note on `run_mpc`.
     """
-    # Problem variables
-    xk_init = CONFIG.xk_init
-    yk_init = CONFIG.yk_init
-    scene = build_scene()
-    robot, viz, configuration = scene
-    robot_mpc = build_mpc_robot(CONFIG, scene)
-    # Footstep planning
     step_planner = FootstepPlanner(
         robot_mpc,
-        CONFIG.simulation_time,
-        CONFIG.duration_double_init,
-        CONFIG.duration_step,
+        config.simulation_time,
+        config.duration_double_init,
+        config.duration_step,
         trajectory_type=trajectory_type,
-        average_speed=CONFIG.average_speed,
-        stop_at=CONFIG.stop_at,
+        average_speed=config.average_speed,
+        stop_at=config.stop_at,
+    )
+    zk_min_x, zk_max_x, zk_min_y, zk_max_y, theta_ref = \
+        step_planner.footsteps_to_array(
+            0, config.simulation_time, config.T_control
+        )
+    t = np.arange(0, config.simulation_time, config.T_control)
+    return step_planner, CopReference(
+        t, zk_min_x, zk_max_x, zk_min_y, zk_max_y, theta_ref
     )
 
-    zk_min_x, zk_max_x, zk_min_y, zk_max_y, theta_ref = step_planner.footsteps_to_array(
-        0, CONFIG.simulation_time, CONFIG.T_control
-    )
 
-    t = np.arange(0, CONFIG.simulation_time, CONFIG.T_control)
-    zk_ref_x = (zk_min_x + zk_max_x) / 2
-    zk_ref_y = (zk_min_y + zk_max_y) / 2
-    plt.plot(t, zk_ref_x, label="zk_ref_x")
-    plt.plot(t, zk_ref_y, label="zk_ref_y")
+def plot_cop_reference(reference: CopReference) -> None:
+    """The planned CoP reference against time."""
+    plt.plot(reference.t, (reference.zk_min_x + reference.zk_max_x) / 2,
+             label="zk_ref_x")
+    plt.plot(reference.t, (reference.zk_min_y + reference.zk_max_y) / 2,
+             label="zk_ref_y")
     plt.xlabel("time (s)")
     plt.ylabel("cop_reference (m)")
     plt.title("footstep references in time")
     plt.legend()
     plt.show()
 
-    # Running the MPC
+
+def run_mpc(config: SimulationConfig,
+            robot_mpc: Robot,
+            step_planner: FootstepPlanner,
+            trajectory_type: str,
+            *,
+            debug: bool = False,
+            store: bool = False,
+            filename: Optional[str] = None,
+            perturbations: Optional[List[Perturbation]] = None) -> MpcResult:
+    """Solve the walking MPC, updating `robot_mpc` in place as it goes.
+
+    Note MPC.__init__ mutates `step_planner`: it calls
+    `extend_time(prediction_time)`, pushing the last step's end_time out so
+    the MPC's prediction horizon can look past simulation_time and still find
+    a step. That extension lands outside the [0, simulation_time) window
+    `plan_footsteps` samples, so it does not change the CoP reference today --
+    but `extend_time` is not idempotent, so build at most one MPC per planner,
+    and keep sampling the reference before getting here.
+    """
     controller = MPC(
-        simulation_time=CONFIG.simulation_time,
-        prediction_time=CONFIG.prediction_time,
-        T_control=CONFIG.T_control,
-        T_pred=CONFIG.T_pred,
+        simulation_time=config.simulation_time,
+        prediction_time=config.prediction_time,
+        T_control=config.T_control,
+        T_pred=config.T_pred,
         robot=robot_mpc,
         footstep_planner=step_planner,
-        alpha=CONFIG.alpha,
-        beta=CONFIG.beta,
-        gamma=CONFIG.gamma,
-        xk_init=xk_init,
-        yk_init=yk_init,
-        g=CONFIG.g,
+        alpha=config.alpha,
+        beta=config.beta,
+        gamma=config.gamma,
+        xk_init=config.xk_init,
+        yk_init=config.yk_init,
+        g=config.g,
         write_hdf5=store,
         debug=debug,
         perturbations=perturbations,
         name=trajectory_type.title() + "Walk",
     )
+    return MpcResult(*controller.run_MPC(filename=filename))
 
-    cop_x, com_x, cop_y, com_y = controller.run_MPC(filename=filename)
 
-    # Plot the results
-    plt.plot(t, cop_x, label="cop")
-    plt.plot(t, com_x, label="com")
-    plt.plot(t, zk_min_x, linewidth=0.7)
-    plt.plot(t, zk_max_x, linewidth=0.7)
+def plot_mpc_results(config: SimulationConfig,
+                     reference: CopReference,
+                     result: MpcResult) -> None:
+    """CoP and CoM against time in x and y, then the trajectory in the plane."""
+    t = reference.t
+
+    plt.plot(t, result.cop_x, label="cop")
+    plt.plot(t, result.com_x, label="com")
+    plt.plot(t, reference.zk_min_x, linewidth=0.7)
+    plt.plot(t, reference.zk_max_x, linewidth=0.7)
     plt.title("x movement")
     plt.xlabel("time (s)")
     plt.ylabel("x (m)")
@@ -184,10 +217,10 @@ def move(trajectory_type:str,
     plt.legend()
     plt.show()
 
-    plt.plot(t, cop_y, label="cop")
-    plt.plot(t, com_y, label="com")
-    plt.plot(t, zk_min_y, linewidth=0.7)
-    plt.plot(t, zk_max_y, linewidth=0.7)
+    plt.plot(t, result.cop_y, label="cop")
+    plt.plot(t, result.com_y, label="com")
+    plt.plot(t, reference.zk_min_y, linewidth=0.7)
+    plt.plot(t, reference.zk_max_y, linewidth=0.7)
     # plt.ylim((-0.8, 0.8))
     plt.title("y movement")
     plt.xlabel("time (s)")
@@ -196,10 +229,15 @@ def move(trajectory_type:str,
     plt.show()
 
     fig, ax = plt.subplots()
-    ax.plot(cop_x, cop_y, label="cop", color="green")
-    ax.plot(com_x, com_y, label="com", color="red")
+    ax.plot(result.cop_x, result.cop_y, label="cop", color="green")
+    ax.plot(result.com_x, result.com_y, label="com", color="red")
     # Plot footsteps
-    plot_foot_steps(ax, (zk_min_x + zk_max_x) / 2, (zk_min_y + zk_max_y) / 2, theta_ref, CONFIG.foot_dimensions, CONFIG.spacing[1])
+    plot_foot_steps(ax,
+                    (reference.zk_min_x + reference.zk_max_x) / 2,
+                    (reference.zk_min_y + reference.zk_max_y) / 2,
+                    reference.theta_ref,
+                    config.foot_dimensions,
+                    config.spacing[1])
     # Display the plot
     plt.legend()
     ax.set_xlabel("x(m)")
@@ -208,7 +246,20 @@ def move(trajectory_type:str,
     plt.title("Trajectory of robot")
     plt.show()
 
-    # Visualize the results with pink
+
+def replay_with_ik(config: SimulationConfig,
+                   scene: PinocchioScene,
+                   robot_mpc: Robot,
+                   *,
+                   store: bool = False,
+                   filename: Optional[str] = None) -> None:
+    """Replay the planned trajectory on the full robot via inverse kinematics.
+
+    Reads the offline trajectories the MPC accumulated on `robot_mpc`, splits
+    them into single-support phases and drives one foot at a time along a
+    Bezier swing while the CoM tracks its planned path.
+    """
+    robot, viz, configuration = scene
 
     viz.initViewer(open=True)
     viz.loadViewerModel()
@@ -233,14 +284,6 @@ def move(trajectory_type:str,
     right_foot_unique = [right_foot[i[0]][:-1] for i in right_indices]
     left_foot_orientation = [left_foot[i[0]][-1] for i in left_indices]
     right_foot_orientation = [right_foot[i[0]][-1] for i in right_indices]
-
-    # print(left_foot_orientation)
-    # print(right_foot_orientation)
-    #
-    # print("left foot ->", left_foot_unique)
-    # print("right foot ->", right_foot_unique)
-    # print("com left ->", corresp_com_left)
-    # print("com right -> ", corresp_com_right)
 
     # define the tasks
     left_foot_task = FrameTask("l_ankle", position_cost=100.0, orientation_cost=1.0)
@@ -281,7 +324,7 @@ def move(trajectory_type:str,
     meshcat_shapes.frame(viewer["l_ankle"], opacity=1.0)
     meshcat_shapes.frame(viewer["l_ankle_target"], opacity=0.5)
     meshcat_shapes.frame(viewer["com"], opacity=1.0, axis_length=1.0)
-    frequency = CONFIG.ik_frequency
+    frequency = config.ik_frequency
     rate = RateLimiter(frequency=frequency)
     # the first position of the right foot
     src_r = configuration.get_transform_frame_to_world("r_ankle").copy()
@@ -290,7 +333,7 @@ def move(trajectory_type:str,
     src_l = configuration.get_transform_frame_to_world("l_ankle").copy()
     src_l = src_l.translation
     time = 0.0
-    file=None
+    file = None
     if store:
         if filename is None:
             raise ValueError("Please provide a filename to store the data")
@@ -300,7 +343,7 @@ def move(trajectory_type:str,
     for i in range(len(right_foot_unique) - 1):
         # left_foot
         dst_l = np.array([*left_foot_unique[i + 1], src_l[2]])
-        curve_l = get_foot_curve(src_l, dst_l, dz=CONFIG.foot_clearance_dz)
+        curve_l = get_foot_curve(src_l, dst_l, dz=config.foot_clearance_dz)
         com_l = get_com_positions(
             corresp_com_left[i][0], corresp_com_left[i][-1], int(frequency)
         )
@@ -330,7 +373,7 @@ def move(trajectory_type:str,
         ).translation
         # right_foot
         dst_r = np.array([*right_foot_unique[i + 1], src_r[2]])
-        curve_r = get_foot_curve(src_r, dst_r, dz=CONFIG.foot_clearance_dz)
+        curve_r = get_foot_curve(src_r, dst_r, dz=config.foot_clearance_dz)
         com_r = get_com_positions(
             corresp_com_right[i][0], corresp_com_right[i][-1], int(frequency)
         )
@@ -362,6 +405,39 @@ def move(trajectory_type:str,
         file.close()
 
 
+def move(trajectory_type: str,
+         debug: bool = False,
+         store: bool = False,
+         perturbations: Optional[List[Perturbation]] = None,
+         filename: Optional[str] = None):
+    """Run one walking simulation end to end.
+
+    Args:
+        trajectory_type: in forward, upwards, upwards_turning
+        debug: if True, will plot intermediate trajectories for the feet during
+               some prediction horizons
+        store: if True, will store the MPC problems and inverse kinematics
+               problems in hdf5 files, useful for benchmarking
+        perturbations: pushes to apply to the robot while it walks
+        filename: name of the hdf5 file to store the data, only relevant if
+                  store is True
+    """
+    scene = build_scene()
+    robot_mpc = build_mpc_robot(CONFIG, scene)
+
+    # Sample the CoP reference before building the MPC: MPC.__init__ mutates
+    # the planner (see run_mpc), and extend_time is not idempotent.
+    step_planner, reference = plan_footsteps(CONFIG, robot_mpc, trajectory_type)
+    plot_cop_reference(reference)
+
+    result = run_mpc(CONFIG, robot_mpc, step_planner, trajectory_type,
+                     debug=debug, store=store, filename=filename,
+                     perturbations=perturbations)
+    plot_mpc_results(CONFIG, reference, result)
+
+    replay_with_ik(CONFIG, scene, robot_mpc, store=store, filename=filename)
+
+
 # A sideways shove, applied once the robot is well into its stride. Off by
 # default: enabling it legitimately changes the resulting trajectory.
 DEFAULT_PERTURBATIONS = [Perturbation(0, 0.6, 6)]
@@ -391,5 +467,3 @@ if __name__ == "__main__":
 
     main(args.trajectory_type, args.debug, args.store, args.filename,
          perturbations=DEFAULT_PERTURBATIONS if args.perturb else None)
-
-
