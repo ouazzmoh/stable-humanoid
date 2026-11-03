@@ -16,7 +16,7 @@ from typing import List, NamedTuple, Optional, Tuple
 import numpy as np
 import matplotlib.pyplot as plt
 import h5py as h5
-from visuals import plot_foot_steps
+from visuals import plot_results
 from robot import Robot
 from config import SimulationConfig
 from jvrc_posture import JVRC_Q_REF
@@ -204,47 +204,20 @@ def plot_mpc_results(config: SimulationConfig,
                      reference: CopReference,
                      result: MpcResult) -> None:
     """CoP and CoM against time in x and y, then the trajectory in the plane."""
-    t = reference.t
-
-    plt.plot(t, result.cop_x, label="cop")
-    plt.plot(t, result.com_x, label="com")
-    plt.plot(t, reference.zk_min_x, linewidth=0.7)
-    plt.plot(t, reference.zk_max_x, linewidth=0.7)
-    plt.title("x movement")
-    plt.xlabel("time (s)")
-    plt.ylabel("x (m)")
-    # plt.ylim(0,2)
-    plt.legend()
-    plt.show()
-
-    plt.plot(t, result.cop_y, label="cop")
-    plt.plot(t, result.com_y, label="com")
-    plt.plot(t, reference.zk_min_y, linewidth=0.7)
-    plt.plot(t, reference.zk_max_y, linewidth=0.7)
-    # plt.ylim((-0.8, 0.8))
-    plt.title("y movement")
-    plt.xlabel("time (s)")
-    plt.ylabel("x (m)")
-    plt.legend()
-    plt.show()
-
-    fig, ax = plt.subplots()
-    ax.plot(result.cop_x, result.cop_y, label="cop", color="green")
-    ax.plot(result.com_x, result.com_y, label="com", color="red")
-    # Plot footsteps
-    plot_foot_steps(ax,
-                    (reference.zk_min_x + reference.zk_max_x) / 2,
-                    (reference.zk_min_y + reference.zk_max_y) / 2,
-                    reference.theta_ref,
-                    config.foot_dimensions,
-                    config.spacing[1])
-    # Display the plot
-    plt.legend()
-    ax.set_xlabel("x(m)")
-    ax.set_ylabel("y(m)")
-    # ax.set_ylim((-0.03, 0.03))
-    plt.title("Trajectory of robot")
-    plt.show()
+    plot_results(
+        result.cop_x,
+        result.com_x,
+        result.cop_y,
+        result.com_y,
+        reference.zk_min_x,
+        reference.zk_max_x,
+        reference.zk_min_y,
+        reference.zk_max_y,
+        reference.theta_ref,
+        config.foot_dimensions,
+        config.spacing[1],
+        t=reference.t,
+    )
 
 
 class IkTasks(NamedTuple):

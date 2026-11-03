@@ -2,7 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import matplotlib.transforms as transforms
-from typing import List
+from typing import List, Optional
 
 from utils import next_com
 
@@ -159,23 +159,34 @@ def plot_results(cop_x: np.ndarray,
                  zk_max_y: np.ndarray,
                  theta_ref: np.ndarray,
                  foot_dimensions: List[float],
-                 spacing: float
+                 spacing: float,
+                 t: Optional[np.ndarray] = None
                  ) -> None:
-    plt.plot(cop_x, label="cop")
-    plt.plot(com_x, label="com")
-    plt.plot(zk_min_x, linewidth=0.7)
-    plt.plot(zk_max_x, linewidth=0.7)
+    """CoP and CoM against time in x and y, then the trajectory in the plane.
+
+    `t` is the time axis; without it the samples are plotted against their
+    index.
+    """
+    xs = np.arange(len(cop_x)) if t is None else t
+    plt.plot(xs, cop_x, label="cop")
+    plt.plot(xs, com_x, label="com")
+    plt.plot(xs, zk_min_x, linewidth=0.7)
+    plt.plot(xs, zk_max_x, linewidth=0.7)
     plt.title("x movement")
+    plt.xlabel("time (s)")
+    plt.ylabel("x (m)")
     # plt.ylim(0,2)
     plt.legend()
     plt.show()
 
-    plt.plot(cop_y, label="cop")
-    plt.plot(com_y, label="com")
-    plt.plot(zk_min_y, linewidth=0.7)
-    plt.plot(zk_max_y, linewidth=0.7)
+    plt.plot(xs, cop_y, label="cop")
+    plt.plot(xs, com_y, label="com")
+    plt.plot(xs, zk_min_y, linewidth=0.7)
+    plt.plot(xs, zk_max_y, linewidth=0.7)
     # plt.ylim((-0.8, 0.8))
     plt.title("y movement")
+    plt.xlabel("time (s)")
+    plt.ylabel("y (m)")
     plt.legend()
     plt.show()
 
