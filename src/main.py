@@ -10,6 +10,7 @@ from pink.tasks import FrameTask, PostureTask
 from com_task import ComTask
 import meshcat_shapes
 import argparse
+from typing import Optional
 
 
 import numpy as np
@@ -17,6 +18,7 @@ import matplotlib.pyplot as plt
 import h5py as h5
 from visuals import plot_foot_steps
 from robot import Robot
+from config import SimulationConfig
 from perturbation import Perturbation
 from footstep_planner import FootstepPlanner
 from controller import MPC
@@ -101,36 +103,31 @@ q_ref = np.array(list_data)
 robot.q0 = q_ref
 configuration = Configuration(robot.model, robot.data, robot.q0)
 
-T_pred = 100e-3  # (s) Sampling time for prediction horizon
-T_control = 100e-3  # (s) Sampling time for control ideal is 5e-3
-simulation_time = 10  # (s)
-prediction_time = 2  # (s) Time for prediction horizon
-g = 9.81
-h = (
-    pin.centerOfMass(configuration.model, configuration.data, configuration.q)[2]
-    + 0.746
-)  # (m)
-foot_dimensions = [
-    0.225,
-    # np.abs(configuration.get_transform_frame_to_world("r_ankle").copy().translation[1]),
-    0.1,
-]
-# length(x), width(y)
-spacing = (
-    0.0,
-    # np.abs(configuration.get_transform_frame_to_world("r_ankle").copy().translation[1] + .3),
-    0.1,
-)
-# lateral spacing between feet
-duration_double_init = 0.8  # (s)  # Duration of double support at the beginning
-duration_step = 0.8  # (s)  Duration of a step
-alpha = 1  # Weight for jerk
-gamma = 1  # Weight for zk_ref
-beta = 1  # Weight for velocity
-average_speed = (0.3, 0)
-stop_at = (8, 10)  # (s)
+CONFIG = SimulationConfig()
 
-robot_mpc = Robot(h, foot_dimensions, spacing_x=spacing[0], spacing_y=spacing[1])
+
+def resolve_com_height(config: SimulationConfig,
+                       configuration: Optional[Configuration]) -> float:
+    """The CoM height the MPC's linear model is linearised around.
+
+    Derived from the loaded robot by default, so it tracks the model and the
+    reference posture. `config.com_height` overrides it for callers that have
+    no Pinocchio model to ask.
+    """
+    if config.com_height is not None:
+        return config.com_height
+    if configuration is None:
+        raise ValueError(
+            "com_height is None and no pink.Configuration was supplied"
+        )
+    return pin.centerOfMass(
+        configuration.model, configuration.data, configuration.q
+    )[2] + config.com_height_offset
+
+
+h = resolve_com_height(CONFIG, configuration)  # (m)
+robot_mpc = Robot(h, CONFIG.foot_dimensions,
+                  spacing_x=CONFIG.spacing[0], spacing_y=CONFIG.spacing[1])
 
 
 def move(trajectory_type:str,
@@ -156,19 +153,19 @@ def move(trajectory_type:str,
     # Footstep planning
     step_planner = FootstepPlanner(
         robot_mpc,
-        simulation_time,
-        duration_double_init,
-        duration_step,
+        CONFIG.simulation_time,
+        CONFIG.duration_double_init,
+        CONFIG.duration_step,
         trajectory_type=trajectory_type,
-        average_speed=average_speed,
-        stop_at=stop_at,
+        average_speed=CONFIG.average_speed,
+        stop_at=CONFIG.stop_at,
     )
 
     zk_min_x, zk_max_x, zk_min_y, zk_max_y, theta_ref = step_planner.footsteps_to_array(
-        0, simulation_time, T_control
+        0, CONFIG.simulation_time, CONFIG.T_control
     )
 
-    t = np.arange(0, simulation_time, T_control)
+    t = np.arange(0, CONFIG.simulation_time, CONFIG.T_control)
     zk_ref_x = (zk_min_x + zk_max_x) / 2
     zk_ref_y = (zk_min_y + zk_max_y) / 2
     plt.plot(t, zk_ref_x, label="zk_ref_x")
@@ -181,17 +178,18 @@ def move(trajectory_type:str,
 
     # Running the MPC
     controller = MPC(
-        simulation_time,
-        prediction_time,
-        T_control,
-        T_pred,
-        robot_mpc,
-        step_planner,
-        alpha,
-        beta,
-        gamma,
-        xk_init,
-        yk_init,
+        simulation_time=CONFIG.simulation_time,
+        prediction_time=CONFIG.prediction_time,
+        T_control=CONFIG.T_control,
+        T_pred=CONFIG.T_pred,
+        robot=robot_mpc,
+        footstep_planner=step_planner,
+        alpha=CONFIG.alpha,
+        beta=CONFIG.beta,
+        gamma=CONFIG.gamma,
+        xk_init=xk_init,
+        yk_init=yk_init,
+        g=CONFIG.g,
         write_hdf5=store,
         debug=debug,
         perturbations=perturbations,
@@ -227,7 +225,7 @@ def move(trajectory_type:str,
     ax.plot(cop_x, cop_y, label="cop", color="green")
     ax.plot(com_x, com_y, label="com", color="red")
     # Plot footsteps
-    plot_foot_steps(ax, (zk_min_x + zk_max_x) / 2, (zk_min_y + zk_max_y) / 2, theta_ref, foot_dimensions, spacing[1])
+    plot_foot_steps(ax, (zk_min_x + zk_max_x) / 2, (zk_min_y + zk_max_y) / 2, theta_ref, CONFIG.foot_dimensions, CONFIG.spacing[1])
     # Display the plot
     plt.legend()
     ax.set_xlabel("x(m)")
@@ -309,7 +307,7 @@ def move(trajectory_type:str,
     meshcat_shapes.frame(viewer["l_ankle"], opacity=1.0)
     meshcat_shapes.frame(viewer["l_ankle_target"], opacity=0.5)
     meshcat_shapes.frame(viewer["com"], opacity=1.0, axis_length=1.0)
-    frequency = 50.0
+    frequency = CONFIG.ik_frequency
     rate = RateLimiter(frequency=frequency)
     # the first position of the right foot
     src_r = configuration.get_transform_frame_to_world("r_ankle").copy()
@@ -328,7 +326,7 @@ def move(trajectory_type:str,
     for i in range(len(right_foot_unique) - 1):
         # left_foot
         dst_l = np.array([*left_foot_unique[i + 1], src_l[2]])
-        curve_l = get_foot_curve(src_l, dst_l, dz=0.15)
+        curve_l = get_foot_curve(src_l, dst_l, dz=CONFIG.foot_clearance_dz)
         com_l = get_com_positions(
             corresp_com_left[i][0], corresp_com_left[i][-1], int(frequency)
         )
@@ -358,7 +356,7 @@ def move(trajectory_type:str,
         ).translation
         # right_foot
         dst_r = np.array([*right_foot_unique[i + 1], src_r[2]])
-        curve_r = get_foot_curve(src_r, dst_r, dz=0.15)
+        curve_r = get_foot_curve(src_r, dst_r, dz=CONFIG.foot_clearance_dz)
         com_r = get_com_positions(
             corresp_com_right[i][0], corresp_com_right[i][-1], int(frequency)
         )
