@@ -247,47 +247,59 @@ def plot_mpc_results(config: SimulationConfig,
     plt.show()
 
 
-def replay_with_ik(config: SimulationConfig,
-                   scene: PinocchioScene,
-                   robot_mpc: Robot,
-                   *,
-                   store: bool = False,
-                   filename: Optional[str] = None) -> None:
-    """Replay the planned trajectory on the full robot via inverse kinematics.
+class IkTasks(NamedTuple):
+    """The pink tasks driving the replay, plus the handles we steer."""
 
-    Reads the offline trajectories the MPC accumulated on `robot_mpc`, splits
-    them into single-support phases and drives one foot at a time along a
-    Bezier swing while the CoM tracks its planned path.
-    """
-    robot, viz, configuration = scene
+    all: list
+    left_foot: FrameTask
+    right_foot: FrameTask
+    com: ComTask
+    pelvis: FrameTask
+    posture: PostureTask
 
-    viz.initViewer(open=True)
-    viz.loadViewerModel()
-    viz.display(configuration.q)
 
+class SupportPhases(NamedTuple):
+    """Per-step footholds and the CoM path between them, split by support foot."""
+
+    left_foot_unique: list
+    right_foot_unique: list
+    left_foot_orientation: list
+    right_foot_orientation: list
+    corresp_com_left: list
+    corresp_com_right: list
+
+
+def split_support_phases(robot_mpc: Robot) -> SupportPhases:
+    """Group the MPC's offline trajectories into one entry per footstep."""
     left_foot = robot_mpc.offline_left_foot_trajectory
     right_foot = robot_mpc.offline_right_foot_trajectory
     com = robot_mpc.offline_com_trajectory
 
-    corresp_com_left = []
-    corresp_com_right = []
-
     left_indices = group_not_none(left_foot)
     right_indices = group_not_none(right_foot)
 
+    corresp_com_left = []
+    corresp_com_right = []
     for k in range(len(left_indices) - 1):
         corresp_com_left.append(com[left_indices[k][1] : left_indices[k + 1][0]])
     for k in range(len(right_indices) - 1):
         corresp_com_right.append(com[right_indices[k][1] : right_indices[k + 1][0]])
 
-    left_foot_unique = [left_foot[i[0]][:-1] for i in left_indices]
-    right_foot_unique = [right_foot[i[0]][:-1] for i in right_indices]
-    left_foot_orientation = [left_foot[i[0]][-1] for i in left_indices]
-    right_foot_orientation = [right_foot[i[0]][-1] for i in right_indices]
+    return SupportPhases(
+        left_foot_unique=[left_foot[i[0]][:-1] for i in left_indices],
+        right_foot_unique=[right_foot[i[0]][:-1] for i in right_indices],
+        left_foot_orientation=[left_foot[i[0]][-1] for i in left_indices],
+        right_foot_orientation=[right_foot[i[0]][-1] for i in right_indices],
+        corresp_com_left=corresp_com_left,
+        corresp_com_right=corresp_com_right,
+    )
 
-    # define the tasks
+
+def build_ik_tasks(scene: PinocchioScene) -> IkTasks:
+    """The five tasks the replay solves, targeted at the current posture."""
+    robot, _, configuration = scene
+
     left_foot_task = FrameTask("l_ankle", position_cost=100.0, orientation_cost=1.0)
-
     pelvis_task = FrameTask(
         "PELVIS_S",
         position_cost=[0.0, 0.0, 1.0],
@@ -313,6 +325,78 @@ def replay_with_ik(config: SimulationConfig,
 
     right_foot_task.set_target(configuration.get_transform_frame_to_world("r_ankle"))
 
+    return IkTasks(tasks, left_foot_task, right_foot_task,
+                   com_task, pelvis_task, posture_task)
+
+
+def step_one_foot(config: SimulationConfig,
+                  scene: PinocchioScene,
+                  ik: IkTasks,
+                  foot_task: FrameTask,
+                  src: np.ndarray,
+                  target_xy,
+                  com_start,
+                  com_end,
+                  orientation_start: float,
+                  orientation_end: float,
+                  solver: str,
+                  rate: RateLimiter,
+                  *,
+                  time: float,
+                  iteration: int,
+                  file,
+                  store: bool) -> np.ndarray:
+    """Swing one foot through a single-support phase.
+
+    Returns the foot's new world translation, to be the next swing's source.
+    """
+    _, viz, configuration = scene
+    frames = int(config.ik_frequency)
+
+    dst = np.array([*target_xy, src[2]])
+    curve = get_foot_curve(src, dst, dz=config.foot_clearance_dz)
+    com = get_com_positions(com_start, com_end, frames)
+    orientation = get_orientations_array(orientation_start, orientation_end, frames)
+    move_foot(
+        configuration,
+        ik.all,
+        foot_task,
+        ik.com,
+        curve,
+        com,
+        orientation,
+        solver,
+        rate,
+        visualizer=viz,
+        time=time,
+        file=file,
+        store_qp=store,
+        iteration=iteration,
+    )
+    return configuration.get_transform_frame_to_world(foot_task.body).translation
+
+
+def replay_with_ik(config: SimulationConfig,
+                   scene: PinocchioScene,
+                   robot_mpc: Robot,
+                   *,
+                   store: bool = False,
+                   filename: Optional[str] = None) -> None:
+    """Replay the planned trajectory on the full robot via inverse kinematics.
+
+    Reads the offline trajectories the MPC accumulated on `robot_mpc`, splits
+    them into single-support phases and drives one foot at a time along a
+    Bezier swing while the CoM tracks its planned path.
+    """
+    _, viz, configuration = scene
+
+    viz.initViewer(open=True)
+    viz.loadViewerModel()
+    viz.display(configuration.q)
+
+    phases = split_support_phases(robot_mpc)
+    ik = build_ik_tasks(scene)
+
     # Select QP solver
     solver = qpsolvers.available_solvers[0]
     if "quadprog" in qpsolvers.available_solvers:
@@ -324,14 +408,12 @@ def replay_with_ik(config: SimulationConfig,
     meshcat_shapes.frame(viewer["l_ankle"], opacity=1.0)
     meshcat_shapes.frame(viewer["l_ankle_target"], opacity=0.5)
     meshcat_shapes.frame(viewer["com"], opacity=1.0, axis_length=1.0)
-    frequency = config.ik_frequency
-    rate = RateLimiter(frequency=frequency)
-    # the first position of the right foot
-    src_r = configuration.get_transform_frame_to_world("r_ankle").copy()
-    src_r = src_r.translation
-    # the first position of the left foot
-    src_l = configuration.get_transform_frame_to_world("l_ankle").copy()
-    src_l = src_l.translation
+    rate = RateLimiter(frequency=config.ik_frequency)
+
+    # the first position of each foot
+    src_r = configuration.get_transform_frame_to_world("r_ankle").copy().translation
+    src_l = configuration.get_transform_frame_to_world("l_ankle").copy().translation
+
     time = 0.0
     file = None
     if store:
@@ -339,68 +421,31 @@ def replay_with_ik(config: SimulationConfig,
             raise ValueError("Please provide a filename to store the data")
         filepath = get_file_path(filename)  # where to save the data
         file = h5.File(filepath, "a")
+
     i_store = 0
-    for i in range(len(right_foot_unique) - 1):
-        # left_foot
-        dst_l = np.array([*left_foot_unique[i + 1], src_l[2]])
-        curve_l = get_foot_curve(src_l, dst_l, dz=config.foot_clearance_dz)
-        com_l = get_com_positions(
-            corresp_com_left[i][0], corresp_com_left[i][-1], int(frequency)
+    for i in range(len(phases.right_foot_unique) - 1):
+        src_l = step_one_foot(
+            config, scene, ik, ik.left_foot, src_l,
+            phases.left_foot_unique[i + 1],
+            phases.corresp_com_left[i][0], phases.corresp_com_left[i][-1],
+            phases.left_foot_orientation[i], phases.left_foot_orientation[i + 1],
+            solver, rate,
+            time=time, iteration=i_store, file=file, store=store,
         )
-        orientation_l = get_orientations_array(
-            left_foot_orientation[i], left_foot_orientation[i + 1], int(frequency)
-        )
-        move_foot(
-            configuration,
-            tasks,
-            left_foot_task,
-            com_task,
-            curve_l,
-            com_l,
-            orientation_l,
-            solver,
-            rate,
-            visualizer=viz,
-            time=time,
-            file=file,
-            store_qp=store,
-            iteration=i_store,
-        )
-        i_store += int(frequency)
+        i_store += int(config.ik_frequency)
         time += 1.0
-        src_l = configuration.get_transform_frame_to_world(
-            left_foot_task.body
-        ).translation
-        # right_foot
-        dst_r = np.array([*right_foot_unique[i + 1], src_r[2]])
-        curve_r = get_foot_curve(src_r, dst_r, dz=config.foot_clearance_dz)
-        com_r = get_com_positions(
-            corresp_com_right[i][0], corresp_com_right[i][-1], int(frequency)
+
+        src_r = step_one_foot(
+            config, scene, ik, ik.right_foot, src_r,
+            phases.right_foot_unique[i + 1],
+            phases.corresp_com_right[i][0], phases.corresp_com_right[i][-1],
+            phases.right_foot_orientation[i], phases.right_foot_orientation[i + 1],
+            solver, rate,
+            time=time, iteration=i_store, file=file, store=store,
         )
-        orientation_r = get_orientations_array(
-            right_foot_orientation[i], right_foot_orientation[i + 1], int(frequency)
-        )
-        move_foot(
-            configuration,
-            tasks,
-            right_foot_task,
-            com_task,
-            curve_r,
-            com_r,
-            orientation_r,
-            solver,
-            rate,
-            visualizer=viz,
-            time=time,
-            file=file,
-            store_qp=store,
-            iteration=i_store,
-        )
-        i_store += int(frequency)
-        src_r = configuration.get_transform_frame_to_world(
-            right_foot_task.body
-        ).translation
+        i_store += int(config.ik_frequency)
         time += 1.0
+
     if store:
         file.close()
 
