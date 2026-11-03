@@ -6,3 +6,9 @@ meshcat_shapes==0.3.0
 matplotlib
 h5py
 robot_descriptions==1.5.0
+# pin==2.6.18 ships wheels built against the numpy 1.x C ABI, so numpy 2.x
+# breaks `import pinocchio`. Nothing in the dependency graph declares this.
+numpy<2
+# Solver the code asks for by name (utils.py, main.py). pin-pink 0.11.0 pulls
+# it in transitively, but newer pink dropped that edge -- keep it explicit.
+quadprog
